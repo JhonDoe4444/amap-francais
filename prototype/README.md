@@ -26,6 +26,11 @@ Ouvrir directement `index.html` dans le navigateur fonctionne aussi. Une connexi
 - **Mode décision** à l'approche d'une manœuvre (≈ 14 s avant, entre 160 et 480 m) : caméra plus basse, branche à prendre surlignée en vert avec chevrons animés, branches à éviter assombries, panneau directionnel, flèches de voies au sol et dans le bandeau.
 - **Alerte « sortie suivante »** quand une autre sortie ou rue du même côté précède la vôtre.
 - **Données absentes** : sans voies dans OSM, le bandeau le dit et la scène reste générale. Rien n'est inventé.
+- **Rejeu de traces GPS** (étape 4 du cadrage) : ouvrir un fichier GPX (enregistré par exemple avec OsmAnd ou GPSLogger sur Android) et le rejouer au rythme réel, ×1 à ×8. La trace est recalée sur la route par le service `match` d'OSRM (100 points max, échantillonnés dans le temps), puis le nombre de voies est lu comme pour un itinéraire. Hors ligne, la trace lissée sert de tracé, sans consignes.
+  - Dans la scène, le point rouge est la position GPS brute (avec ses 12 précédentes et un disque de précision) et la flèche la position recalée sur la route : on distingue bien position sur l'itinéraire et position mesurée.
+  - Précision estimée = écart latéral moyen à la route sur les 10 dernières secondes (ou `hdop` × 5 m si le GPX le fournit). Au-delà de ±12 m, ou après plus de 3 s sans point, la distance est arrondie (« ≈ 200 m ») et le décompte « ignorez la première sortie » est masqué. À plus de 35 m de la route pendant 3 points, « Hors itinéraire » s'affiche.
+  - Bilan de la trace : points, durée, précision moyenne, temps en position imprécise, trous, points hors route, confiance du recalage.
+  - **Traces d'exemple** sur les 4 scénarios, avec une précision réglable (±3, ±8 ou ±15 m avec trous de réception). Le bruit est tiré d'une graine fixe : chaque rejeu est identique, donc comparable.
 - **Vue 2D** classique (vue du dessus, nord en haut) pour comparer avec la 3D, comme prévu à l'étape 5 du cadrage.
 - **4 scénarios de test** hors ligne : bifurcation à deux branches, sorties rapprochées, carrefour à cinq voies, voies non renseignées. Leur géométrie est saisie à la main et ne décrit pas un lieu réel.
 
@@ -62,7 +67,8 @@ Aucune clé d'API ni compte n'est nécessaire.
 - Le serveur OSRM de démonstration peut être lent ou refuser des requêtes ; c'est la première chose à héberger soi-même.
 - OSRM ne transmet pas `destination:lanes` voie par voie : les destinations s'affichent au niveau de la manœuvre.
 - Les branches non prises sont dessinées depuis les angles des intersections OSRM (schématique), pas depuis la vraie géométrie des bretelles. L'étape suivante est d'extraire la géométrie OSM autour de chaque échangeur.
-- La position est simulée le long de l'itinéraire. Pas encore de GPS temps réel ni de rejeu de traces GPX.
+- Pas encore de GPS temps réel : seules des traces enregistrées sont rejouées.
+- Le recalage OSRM garde le plus long morceau quand la trace est coupée en plusieurs.
 - Pas de voix, pas de trafic, pas de recalcul en cas d'écart.
 
 ## Pistes pour la suite
@@ -70,5 +76,5 @@ Aucune clé d'API ni compte n'est nécessaire.
 1. Héberger OSRM ou Valhalla sur l'extrait OSM Île-de-France (Valhalla expose mieux les voies et les panneaux).
 2. Audit des tags `lanes`, `turn:lanes`, `destination:lanes` sur une zone test (A6/A10, A86, A13/A12) via Overpass.
 3. Géométrie réelle des bretelles autour des échangeurs pour la scène 3D.
-4. Rejeu de traces GPX enregistrées, puis GPS temps réel.
+4. GPS temps réel (le rejeu de traces est fait).
 5. Test utilisateur 3D contre 2D sur les scénarios.
