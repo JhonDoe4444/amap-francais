@@ -37,6 +37,26 @@
       <div class="scenarios" id="scenarioList"></div>
     </section>
 
+    <section class="block" id="replayBlock">
+      <h2>Rejeu de traces GPS</h2>
+      <p class="note">Rejoue un trajet enregistré au rythme réel. Le point rouge est la position GPS brute, la flèche la position recalée sur la route.</p>
+      <div class="row">
+        <label class="btn btn-primary" for="gpxInput">Ouvrir un fichier GPX</label>
+        <input id="gpxInput" type="file" accept=".gpx,application/gpx+xml,application/xml,text/xml" hidden />
+      </div>
+      <div class="field-inline">
+        <label for="noiseSel">Traces d’exemple, précision GPS</label>
+        <select id="noiseSel">
+          <option value="3">Bonne (±3 m)</option>
+          <option value="8" selected>Moyenne (±8 m)</option>
+          <option value="15">Mauvaise (±15 m, trous)</option>
+        </select>
+      </div>
+      <div class="presets" id="tracePresets"></div>
+      <p class="msg" id="traceMsg" role="status"></p>
+      <div class="summary" id="traceSummary" hidden></div>
+    </section>
+
     <footer class="credits">
       Données © contributeurs <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> ·
       itinéraires <a href="https://project-osrm.org/" target="_blank" rel="noopener">OSRM</a> ·
@@ -69,6 +89,7 @@
         <div class="lanes" id="lanes" hidden></div>
       </div>
       <div class="hint" id="hint" hidden></div>
+      <div class="gps-chip" id="gpsChip" hidden></div>
     </div>
 
     <div id="srcNote" class="src-note"></div>

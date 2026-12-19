@@ -139,6 +139,15 @@ button, input, select { font: inherit; color: inherit; }
 .mk-to { background: var(--warn); }
 .mk-car { width: 0; height: 0; border: none; border-radius: 0; box-shadow: none; border-left: 8px solid transparent; border-right: 8px solid transparent; border-bottom: 18px solid #fff; filter: drop-shadow(0 0 3px var(--guide)); }
 
+#replayBlock .row { margin-bottom: 10px; }
+.field-inline { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
+.field-inline select { background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 7px 6px; }
+.trace-title { font-weight: 700; font-size: 14px; overflow-wrap: anywhere; }
+.gps-chip { font-size: 13px; font-weight: 700; padding: 5px 10px; border-radius: 999px; border: 1px solid; background: rgba(13, 22, 40, .92); font-variant-numeric: tabular-nums; }
+.gps-chip.ok { color: var(--decide); border-color: var(--decide); }
+.gps-chip.mid { color: var(--warn); border-color: var(--warn); }
+.gps-chip.bad { color: #ff8f80; border-color: #ff8f80; }
+
 @media (max-width: 760px) {
   #app { grid-template-columns: 1fr; grid-template-rows: 1fr; }
   #panel { position: absolute; left: 0; right: 0; bottom: 0; max-height: 58%; border-right: none; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; padding: 14px 16px; }
@@ -201,6 +210,26 @@ button, input, select { font: inherit; color: inherit; }
       <div class="scenarios" id="scenarioList"></div>
     </section>
 
+    <section class="block" id="replayBlock">
+      <h2>Rejeu de traces GPS</h2>
+      <p class="note">Rejoue un trajet enregistré au rythme réel. Le point rouge est la position GPS brute, la flèche la position recalée sur la route.</p>
+      <div class="row">
+        <label class="btn btn-primary" for="gpxInput">Ouvrir un fichier GPX</label>
+        <input id="gpxInput" type="file" accept=".gpx,application/gpx+xml,application/xml,text/xml" hidden />
+      </div>
+      <div class="field-inline">
+        <label for="noiseSel">Traces d’exemple, précision GPS</label>
+        <select id="noiseSel">
+          <option value="3">Bonne (±3 m)</option>
+          <option value="8" selected>Moyenne (±8 m)</option>
+          <option value="15">Mauvaise (±15 m, trous)</option>
+        </select>
+      </div>
+      <div class="presets" id="tracePresets"></div>
+      <p class="msg" id="traceMsg" role="status"></p>
+      <div class="summary" id="traceSummary" hidden></div>
+    </section>
+
     <footer class="credits">
       Données © contributeurs <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> ·
       itinéraires <a href="https://project-osrm.org/" target="_blank" rel="noopener">OSRM</a> ·
@@ -233,6 +262,7 @@ button, input, select { font: inherit; color: inherit; }
         <div class="lanes" id="lanes" hidden></div>
       </div>
       <div class="hint" id="hint" hidden></div>
+      <div class="gps-chip" id="gpsChip" hidden></div>
     </div>
 
     <div id="srcNote" class="src-note"></div>
@@ -268,6 +298,7 @@ button, input, select { font: inherit; color: inherit; }
     styleUrl: 'https://tiles.openfreemap.org/styles/liberty',
     osrmUrl: 'https://router.project-osrm.org/route/v1/driving/',
     valhallaUrl: 'https://valhalla1.openstreetmap.de/trace_attributes',
+    osrmMatchUrl: 'https://router.project-osrm.org/match/v1/driving/',
     geocoders: [
       'https://data.geopf.fr/geocodage/search',
       'https://api-adresse.data.gouv.fr/search/',
@@ -497,6 +528,168 @@ button, input, select { font: inherit; color: inherit; }
     R.baseSegs = (js.edges || []).map((e) => [locate(shape[e.begin_shape_index]), locate(shape[e.end_shape_index]), e.lane_count || 0])
       .filter((s) => s[2] >= 2);
     laneProfile(R);
+  }
+
+  // ---------- rejeu de traces GPS ----------
+  // Une trace = suite d'échantillons {t (s), x, y (m), acc (m ou null)}. Chaque échantillon est projeté sur
+  // l'itinéraire : « along » donne la position recalée, « off » l'écart latéral (négatif = à gauche).
+  const GPS_IMPRECISE = 12;   // au-delà, pas de décompte de sorties ni de distance fine
+  const OFF_ROUTE = 35;       // écart latéral qui signale une sortie d'itinéraire
+  function mulberry32(a) {
+    return function () { a |= 0; a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  }
+  function gauss(rnd) { let u = 0; while (!u) u = rnd(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rnd()); }
+  function projectOnRoute(R, p, hint) {
+    const n = R.pts.length;
+    let lo = 0, hi = n - 1;
+    if (hint != null) { const i = idxAt(R.s, hint); lo = Math.max(0, i - 60); hi = Math.min(n - 1, i + 250); }
+    let best = null;
+    for (let i = lo; i < hi; i++) {
+      const a = R.pts[i], b = R.pts[i + 1], dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy || 1;
+      const t = clamp(((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / L2, 0, 1);
+      const d = Math.hypot(p[0] - a[0] - dx * t, p[1] - a[1] - dy * t);
+      if (!best || d < best.d) best = { d, along: R.s[i] + t * Math.sqrt(L2), off: (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) > 0 ? -d : d };
+    }
+    return best;
+  }
+  function attachTrace(R, samples) {
+    let hint = null;
+    const P = samples.map((s) => {
+      const pr = projectOnRoute(R, [s.x, s.y], hint);
+      hint = pr.along;
+      return { t: s.t, x: s.x, y: s.y, acc: s.acc, along: pr.along, off: pr.off };
+    });
+    for (let i = 1; i < P.length; i++) if (P[i].along < P[i - 1].along) P[i].along = P[i - 1].along;
+    P.forEach((o, i) => {
+      let s = 0, c = 0;
+      for (let j = Math.max(0, i - 9); j <= i; j++) { s += P[j].off * P[j].off; c++; }
+      o.rms = Math.sqrt(s / c);
+      o.err = o.acc != null ? Math.max(o.acc, o.rms) : o.rms;
+      o.gap = i ? o.t - P[i - 1].t : 1;
+    });
+    const dur = P[P.length - 1].t - P[0].t;
+    const bad = P.filter((o) => o.err > GPS_IMPRECISE).length;
+    R.trace = {
+      pts: P, t0: P[0].t, dur,
+      stats: {
+        n: P.length, dur, meanErr: P.reduce((a, o) => a + o.err, 0) / P.length,
+        badShare: bad / P.length, gaps: P.filter((o) => o.gap > 3).length, offRoute: P.filter((o) => Math.abs(o.off) > OFF_ROUTE).length,
+      },
+    };
+    R.speed = Math.max(3, (P[P.length - 1].along - P[0].along) / Math.max(1, dur));
+    return R;
+  }
+  function traceState(R, T) {
+    const P = R.trace.pts, tt = R.trace.t0 + T;
+    let lo = 0, hi = P.length - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (P[m].t <= tt) lo = m; else hi = m; }
+    const i = tt >= P[hi].t ? hi : lo, a = P[i], b = P[Math.min(P.length - 1, i + 1)];
+    const f = b.t > a.t ? clamp((tt - a.t) / (b.t - a.t), 0, 1) : 0;
+    const j = Math.max(0, i - 3);
+    let away = 0;
+    for (let k = Math.max(0, i - 2); k <= i; k++) if (Math.abs(P[k].off) > OFF_ROUTE) away++;
+    return {
+      along: lerp(a.along, b.along, f), raw: a, err: a.err, gap: tt - a.t,
+      speed: (a.along - P[j].along) / Math.max(1, a.t - P[j].t), offRoute: away >= 3,
+      trail: P.slice(Math.max(0, i - 12), i + 1),
+    };
+  }
+  function timeAtAlong(R, along) {
+    const P = R.trace.pts;
+    for (const o of P) if (o.along >= along) return o.t - R.trace.t0;
+    return R.trace.dur;
+  }
+  // Trace simulée sur un scénario : biais corrélé (marche aléatoire amortie, écart-type ≈ sigma), 1 Hz,
+  // ralentissement près des manœuvres, trous de réception si le signal est mauvais. Graine fixe = rejeu identique.
+  function syntheticTrace(R, sigma, seed, start) {
+    const rnd = mulberry32(seed), out = [], man = R.maneuvers.filter((m) => m.decision);
+    let d = start || 0, t = 0, bx = 0, by = 0;
+    while (d < R.total) {
+      const p = pointAt(R, d);
+      bx = bx * 0.9 + gauss(rnd) * sigma * 0.37; by = by * 0.9 + gauss(rnd) * sigma * 0.37;
+      if (!(sigma >= 10 && rnd() < 0.06)) out.push({ t, x: p.x + bx, y: p.y + by, acc: null });
+      let v = R.speed;
+      man.forEach((m) => { const k = Math.abs(m.along - d); if (k < 150) v *= lerp(0.6, 1, k / 150); });
+      d += v * (0.95 + 0.1 * rnd()); t += 1;
+    }
+    return out;
+  }
+  function parseGpx(text) {
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    if (doc.getElementsByTagName('parsererror').length) throw new Error('Ce fichier n’est pas un GPX lisible.');
+    let nodes = Array.from(doc.getElementsByTagName('trkpt'));
+    if (!nodes.length) nodes = Array.from(doc.getElementsByTagName('rtept'));
+    const tag = (n, k) => { const e = n.getElementsByTagName(k)[0]; return e ? e.textContent.trim() : null; };
+    const pts = nodes.map((n) => {
+      const tm = tag(n, 'time'), hd = tag(n, 'hdop');
+      return { lon: Number(n.getAttribute('lon')), lat: Number(n.getAttribute('lat')), t: tm ? Date.parse(tm) / 1000 : null, hdop: hd ? Number(hd) : null };
+    }).filter((p) => isFinite(p.lat) && isFinite(p.lon));
+    if (pts.length < 5) throw new Error('La trace contient moins de 5 points.');
+    const nameEl = doc.getElementsByTagName('name')[0];
+    // sans horodatage : on suppose 50 km/h
+    const hasTime = pts.every((p) => isFinite(p.t));
+    if (!hasTime) {
+      const proj = makeProjector([pts[0].lon, pts[0].lat]);
+      let t = 0; pts[0].t = 0;
+      for (let i = 1; i < pts.length; i++) { const a = proj.fwd([pts[i - 1].lon, pts[i - 1].lat]), b = proj.fwd([pts[i].lon, pts[i].lat]); t += Math.hypot(b[0] - a[0], b[1] - a[1]) / 13.9; pts[i].t = t; }
+    }
+    const clean = [pts[0]];
+    pts.forEach((p) => { if (p.t > clean[clean.length - 1].t) clean.push(p); });
+    return { pts: clean, name: nameEl ? nameEl.textContent.trim() : '', hasTime };
+  }
+  function downsampleByTime(pts, max) {
+    if (pts.length <= max) return pts;
+    const out = [], t0 = pts[0].t, span = pts[pts.length - 1].t - t0;
+    let k = 0;
+    for (let i = 0; i < max; i++) {
+      const target = t0 + span * i / (max - 1);
+      while (k < pts.length - 1 && pts[k].t < target) k++;
+      if (!out.length || out[out.length - 1] !== pts[k]) out.push(pts[k]);
+    }
+    return out;
+  }
+  function routeFromTrace(pts) {
+    const ll = pts.map((p, i) => {
+      let x = 0, y = 0, c = 0;
+      for (let j = Math.max(0, i - 2); j <= Math.min(pts.length - 1, i + 2); j++) { x += pts[j].lon; y += pts[j].lat; c++; }
+      return [x / c, y / c];
+    });
+    const proj = makeProjector(ll[0]);
+    const R = {
+      source: 'gpx', pts: resample(ll.map(proj.fwd), 6), proj, lonlat: ll, speed: 13.9, maneuvers: [], junctions: [],
+      laneSegs: [], baseSegs: [], defaultWidth: 10, coverage: { decisions: 0, lanesKnown: 0 },
+    };
+    R.s = cumul(R.pts); R.total = R.s[R.s.length - 1];
+    R.maneuvers.push({ along: 0, kind: 'depart', road: '', branches: [] }, { along: R.total, kind: 'arrive', branches: [] });
+    finishRoute(R); laneProfile(R);
+    return R;
+  }
+  async function routeFromGpx(g) {
+    let R = null, matchInfo = null;
+    try {
+      const sel = downsampleByTime(g.pts, 100);
+      const acc = (p) => (p.hdop ? p.hdop * 5 : 10);
+      const url = CFG.osrmMatchUrl + sel.map((p) => p.lon.toFixed(6) + ',' + p.lat.toFixed(6)).join(';') +
+        '?overview=full&geometries=geojson&steps=true&gaps=ignore&tidy=true' +
+        '&timestamps=' + sel.map((p) => Math.round(p.t)).join(';') +
+        '&radiuses=' + sel.map((p) => Math.round(clamp(acc(p) * 2, 10, 50))).join(';');
+      const res = await fetchTimeout(url, 15000);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const js = await res.json();
+      if (js.code !== 'Ok' || !js.matchings || !js.matchings.length) throw new Error(js.message || 'non recalée');
+      const best = js.matchings.reduce((a, b) => (b.distance > a.distance ? b : a));
+      R = fromOsrm({ routes: [best] }, { label: '' }, { label: '' });
+      matchInfo = { confidence: best.confidence, parts: js.matchings.length };
+      R.note = 'Trace GPS recalée sur la route par OSRM (map matching). Voies tracées seulement quand OSM les renseigne.';
+    } catch (e) {
+      R = routeFromTrace(g.pts);
+      R.note = 'Trace non recalée (service OSRM indisponible) : le tracé suit la trace lissée, sans consignes ni voies.';
+    }
+    if (R.source === 'osrm') { try { await fetchLaneCounts(R); } catch (e) { /* voies aux carrefours seulement */ } }
+    R.source = R.source === 'osrm' ? 'osrm' : 'gpx';
+    R.matchInfo = matchInfo;
+    attachTrace(R, g.pts.map((p) => { const xy = R.proj.fwd([p.lon, p.lat]); return { t: p.t, x: xy[0], y: xy[1], acc: p.hdop ? p.hdop * 5 : null }; }));
+    return R;
   }
 
   // Scénarios : tracé « tortue » (droites et arcs), en mètres.
@@ -791,6 +984,19 @@ button, input, select { font: inherit; color: inherit; }
     halo.rotation.x = -Math.PI / 2; halo.position.y = 0.12;
     car.add(halo, arrow); scene.add(car);
 
+    const gps = new THREE.Group(), dotGeo = new THREE.CircleGeometry(1, 20);
+    const dots = [];
+    for (let i = 0; i < 13; i++) {
+      const last = i === 12;
+      const mk = new THREE.Mesh(dotGeo, new THREE.MeshBasicMaterial({ color: last ? 0xff6b5e : 0xffa39a, transparent: true, opacity: last ? 1 : 0.15 + 0.5 * i / 12, depthTest: false }));
+      mk.rotation.x = -Math.PI / 2; mk.scale.setScalar(last ? 2.2 : 1.1); mk.renderOrder = 6; dots.push(mk); gps.add(mk);
+    }
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.94, 1, 48), new THREE.MeshBasicMaterial({ color: 0xff6b5e, transparent: true, opacity: 0.55, depthTest: false }));
+    ring.rotation.x = -Math.PI / 2; ring.renderOrder = 6; gps.add(ring);
+    const disc = new THREE.Mesh(new THREE.CircleGeometry(1, 48), new THREE.MeshBasicMaterial({ color: 0xff6b5e, transparent: true, opacity: 0.08, depthTest: false }));
+    disc.rotation.x = -Math.PI / 2; disc.renderOrder = 5; gps.add(disc);
+    gps.visible = false; scene.add(gps);
+    Object.assign(GL, { gps, gpsDots: dots, gpsRing: ring, gpsDisc: disc });
     Object.assign(GL, { renderer, scene, camera, ground, grid, car, routeGroup: null, focus: null, camPos: new THREE.Vector3(), camLook: new THREE.Vector3() });
     window.addEventListener('resize', resizeScene);
     resizeScene();
@@ -905,7 +1111,7 @@ button, input, select { font: inherit; color: inherit; }
   }
 
   // ---------- état de la simulation ----------
-  const SIM = { R: null, pos: 0, playing: false, mult: 2, view: '3d', decision: 0, time: 0, last: 0, hudAt: 0 };
+  const SIM = { R: null, pos: 0, playing: false, mult: 2, view: '3d', decision: 0, time: 0, last: 0, hudAt: 0, tt: 0, gps: null };
 
   function nextManeuver(R, pos) {
     for (const m of R.maneuvers) if (m.along > pos + 1 && m.kind !== 'depart') return m;
@@ -920,9 +1126,16 @@ button, input, select { font: inherit; color: inherit; }
     SIM.last = t; SIM.time += dt;
     const R = SIM.R;
     if (SIM.playing) {
-      SIM.pos += R.speed * SIM.mult * dt;
-      if (SIM.pos >= R.total) { SIM.pos = R.total; setPlaying(false); }
+      if (R.trace) {
+        SIM.tt += SIM.mult * dt;
+        if (SIM.tt >= R.trace.dur) { SIM.tt = R.trace.dur; setPlaying(false); }
+      } else {
+        SIM.pos += R.speed * SIM.mult * dt;
+        if (SIM.pos >= R.total) { SIM.pos = R.total; setPlaying(false); }
+      }
     }
+    SIM.gps = R.trace ? traceState(R, SIM.tt) : null;
+    if (SIM.gps) SIM.pos = SIM.gps.along;
     const m = nextManeuver(R, SIM.pos);
     const toNext = m.along - SIM.pos;
     const range = decisionRange(R);
@@ -944,10 +1157,24 @@ button, input, select { font: inherit; color: inherit; }
     const p = pointAt(R, SIM.pos), hd = headingAt(R, SIM.pos, 10);
     GL.car.position.set(p.x, 0, -p.y);
     GL.car.rotation.y = -hd * RAD;
+    updateGpsMarks(SIM.gps);
     updateCamera(R, p, toNext, dt);
     GL.renderer.render(GL.scene, GL.camera);
 
     if (t - SIM.hudAt > 90) { SIM.hudAt = t; updateHud(R, m, toNext, range); updateMinimap(R, p, hd); }
+  }
+
+  function updateGpsMarks(g) {
+    GL.gps.visible = !!g;
+    if (!g) return;
+    const tr = g.trail, n = tr.length;
+    GL.gpsDots.forEach((d, i) => {
+      const o = tr[n - 13 + i];
+      d.visible = !!o;
+      if (o) d.position.set(o.x, 0.6, -o.y);
+    });
+    const r = Math.max(2, g.err);
+    [GL.gpsRing, GL.gpsDisc].forEach((m) => { m.position.set(g.raw.x, 0.55, -g.raw.y); m.scale.set(r, r, 1); });
   }
 
   function validRange(lanes) {
@@ -981,7 +1208,8 @@ button, input, select { font: inherit; color: inherit; }
 
   function updateHud(R, m, toNext, range) {
     const ban = $('#banner'), decide = SIM.decision > 0.5;
-    $('#manDist').textContent = m.kind === 'arrive' && toNext < 5 ? 'Arrivé' : fmtDist(toNext);
+    const g = SIM.gps, vague = g && (g.err > GPS_IMPRECISE || g.gap > 3);
+    $('#manDist').textContent = m.kind === 'arrive' && toNext < 5 ? 'Arrivé' : vague ? '≈ ' + fmtDist(Math.round(toNext / 100) * 100) : fmtDist(toNext);
     $('#manText').textContent = m.text;
     $('#manRoad').textContent = m.kind === 'off ramp' || m.kind === 'fork' ? (m.road || '') : (m.destinations && m.road ? m.road : '');
     ban.classList.toggle('decide', decide);
@@ -992,7 +1220,9 @@ button, input, select { font: inherit; color: inherit; }
     // sorties intermédiaires du même côté
     const hint = $('#hint');
     let msg = '';
-    if (m.decision && m.side && toNext < range * 2.5) {
+    if (g && g.offRoute) msg = 'Hors itinéraire : la position GPS s’écarte de plus de ' + OFF_ROUTE + ' m de la route prévue.';
+    else if (vague && m.decision && toNext < range * 2.5) msg = 'Position GPS imprécise : suivez les panneaux, le décompte des sorties est masqué.';
+    else if (m.decision && m.side && toNext < range * 2.5) {
       const before = R.junctions.filter((j) => j.along > SIM.pos + 5 && j.along < m.along - 5 && j.branches.some((b) => b.side === m.side && Math.abs(b.rel) < 110));
       if (before.length && before.length <= 3) {
         const what = m.kind === 'off ramp' || m.kind === 'fork' ? 'sortie' : 'rue';
@@ -1003,12 +1233,19 @@ button, input, select { font: inherit; color: inherit; }
       }
     }
     hint.textContent = msg; hint.hidden = !msg;
-    const kmh = SIM.playing ? Math.round(R.speed * 3.6) : 0;
+    const kmh = g ? Math.round(g.speed * 3.6) : SIM.playing ? Math.round(R.speed * 3.6) : 0;
     const remain = R.total - SIM.pos;
     const k = R.laneArr[idxAt(R.s, SIM.pos)];
-    $('#stats').innerHTML = '<b>' + kmh + '</b> km/h simulés · ' + (k >= 1 ? '<b>' + k + '</b> voie' + (k > 1 ? 's' : '') : 'voies inconnues') +
-      ' · reste <b>' + fmtDist(remain) + '</b> · ' + fmtDur(remain / R.speed);
-    const sc = $('#scrub'); if (document.activeElement !== sc) sc.value = Math.round(SIM.pos / R.total * 1000);
+    $('#stats').innerHTML = '<b>' + kmh + '</b> km/h ' + (g ? 'mesurés' : 'simulés') + ' · ' + (k >= 1 ? '<b>' + k + '</b> voie' + (k > 1 ? 's' : '') : 'voies inconnues') +
+      ' · reste <b>' + fmtDist(remain) + '</b> · ' + fmtDur(g ? R.trace.dur - SIM.tt : remain / R.speed);
+    const chip = $('#gpsChip');
+    chip.hidden = !g;
+    if (g) {
+      const lvl = g.gap > 3 ? 'bad' : g.err <= 5 ? 'ok' : g.err <= GPS_IMPRECISE ? 'mid' : 'bad';
+      chip.className = 'gps-chip ' + lvl;
+      chip.textContent = g.gap > 3 ? 'Signal GPS perdu depuis ' + Math.round(g.gap) + ' s' : 'GPS ±' + Math.round(g.err) + ' m · écart à la route ' + Math.round(Math.abs(g.raw.off)) + ' m';
+    }
+    const sc = $('#scrub'); if (document.activeElement !== sc) sc.value = Math.round((g ? SIM.tt / Math.max(1, R.trace.dur) : SIM.pos / R.total) * 1000);
   }
   function renderLanes(m, show) {
     const box = $('#lanes');
@@ -1034,9 +1271,9 @@ button, input, select { font: inherit; color: inherit; }
     $('#playBtn').setAttribute('aria-label', on ? 'Pause' : 'Lecture');
   }
   function startNav(R, startPos) {
-    SIM.R = R; SIM.pos = startPos || 0; SIM.decision = 0;
+    SIM.R = R; SIM.pos = startPos || 0; SIM.decision = 0; SIM.tt = 0; SIM.gps = null;
     $('#app').dataset.mode = 'nav';
-    $('#app').classList.toggle('no-minimap', !(R.source === 'osrm' && MAP.ok));
+    $('#app').classList.toggle('no-minimap', !(R.lonlat && MAP.ok));
     $('#app').classList.remove('panel-open');
     $('#srcNote').textContent = R.note;
     resizeScene();
@@ -1101,7 +1338,7 @@ button, input, select { font: inherit; color: inherit; }
     MAP.map.fitBounds(b, { padding: 70, pitch: 45, duration: 800 });
   }
   function updateMinimap(R, p, hd) {
-    if (!MAP.ok || R.source !== 'osrm') return;
+    if (!MAP.ok || !R.lonlat) return;
     const ll = R.proj.inv([p.x, p.y]);
     if (!MAP.car) {
       const el = document.createElement('div'); el.className = 'mk mk-car';
@@ -1253,15 +1490,25 @@ button, input, select { font: inherit; color: inherit; }
     });
     bindSearch('from'); bindSearch('to');
 
-    $('#playBtn').addEventListener('click', () => { if (SIM.pos >= SIM.R.total) SIM.pos = 0; setPlaying(!SIM.playing); });
+    $('#playBtn').addEventListener('click', () => {
+      const R = SIM.R;
+      if (R.trace ? SIM.tt >= R.trace.dur : SIM.pos >= R.total) { SIM.pos = 0; SIM.tt = 0; GL.camInit = false; }
+      setPlaying(!SIM.playing);
+    });
     $('#speedSel').addEventListener('change', (e) => { SIM.mult = Number(e.target.value); });
-    $('#scrub').addEventListener('input', (e) => { SIM.pos = Number(e.target.value) / 1000 * SIM.R.total; GL.camInit = false; });
+    $('#scrub').addEventListener('input', (e) => {
+      const f = Number(e.target.value) / 1000;
+      if (SIM.R.trace) SIM.tt = f * SIM.R.trace.dur; else SIM.pos = f * SIM.R.total;
+      GL.camInit = false;
+    });
     $('#replayBtn').addEventListener('click', () => {
       const R = SIM.R, ahead = R.maneuvers.filter((m) => m.decision && m.along > SIM.pos - 80);
       const prev = R.maneuvers.filter((m) => m.decision && m.along <= SIM.pos - 80).pop();
       const m = (prev && (!ahead.length || SIM.pos - prev.along < 300)) ? prev : ahead[0] || prev;
       if (!m) return;
-      SIM.pos = Math.max(0, m.along - decisionRange(R) - 250); GL.camInit = false; setPlaying(true);
+      SIM.pos = Math.max(0, m.along - decisionRange(R) - 250);
+      if (R.trace) SIM.tt = timeAtAlong(R, SIM.pos);
+      GL.camInit = false; setPlaying(true);
     });
     $('#viewBtn').addEventListener('click', () => {
       SIM.view = SIM.view === '3d' ? '2d' : '3d';
@@ -1275,6 +1522,62 @@ button, input, select { font: inherit; color: inherit; }
       if (e.code === 'Space') { e.preventDefault(); $('#playBtn').click(); }
     });
   }
+  function buildReplayPanel() {
+    const box = $('#tracePresets');
+    SCENARIOS.forEach((sc, i) => {
+      const b = document.createElement('button'); b.type = 'button'; b.textContent = sc.title;
+      b.addEventListener('click', () => {
+        const sigma = Number($('#noiseSel').value);
+        const R = fromScenario(sc);
+        attachTrace(R, syntheticTrace(R, sigma, 1000 * (i + 1) + sigma, Math.max(0, sc.start - 200)));
+        R.note = 'Trace GPS simulée (précision réglée à ±' + sigma + ' m, graine fixe : le rejeu est identique à chaque fois). Point rouge : GPS brut ; flèche : position recalée.';
+        showTraceSummary(R, sc.title + ' · ±' + sigma + ' m');
+        startNav(R);
+      });
+      box.appendChild(b);
+    });
+    $('#gpxInput').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      const msg = $('#traceMsg');
+      e.target.value = '';
+      if (!file) return;
+      msg.className = 'msg'; msg.textContent = 'Lecture de ' + file.name + '…';
+      try {
+        const g = parseGpx(await file.text());
+        const c = g.pts[Math.floor(g.pts.length / 2)];
+        const outIdf = c.lon < 1.4 || c.lon > 3.6 || c.lat < 48.1 || c.lat > 49.25;
+        msg.textContent = 'Recalage de ' + g.pts.length + ' points sur la route…';
+        const R = await routeFromGpx(g);
+        R.title = g.name || file.name;
+        MAP.route = R; showRouteOnMap(R);
+        const warn = [];
+        if (!g.hasTime) warn.push('pas d’horodatage, vitesse supposée de 50 km/h');
+        if (outIdf) warn.push('trace hors Île-de-France');
+        msg.textContent = warn.length ? 'Attention : ' + warn.join(', ') + '.' : '';
+        showTraceSummary(R, R.title);
+      } catch (err) {
+        msg.className = 'msg error';
+        msg.textContent = err.message || 'Impossible de lire ce fichier.';
+      }
+    });
+  }
+  function showTraceSummary(R, title) {
+    const s = R.trace.stats, box = $('#traceSummary');
+    const match = R.matchInfo ? 'OSRM, confiance ' + Math.round(R.matchInfo.confidence * 100) + ' %' + (R.matchInfo.parts > 1 ? ' (' + R.matchInfo.parts + ' morceaux, le plus long gardé)' : '')
+      : R.source === 'gpx' ? 'non recalée' : 'scénario d’exemple';
+    box.innerHTML = '<div class="trace-title"></div>' +
+      '<dl><dt>Points · durée</dt><dd>' + s.n + ' · ' + fmtDur(s.dur) + '</dd>' +
+      '<dt>Précision moyenne</dt><dd>±' + Math.round(s.meanErr) + ' m</dd>' +
+      '<dt>Temps en position imprécise</dt><dd>' + Math.round(s.badShare * 100) + ' %</dd>' +
+      '<dt>Trous de plus de 3 s</dt><dd>' + s.gaps + '</dd>' +
+      '<dt>Points à plus de ' + OFF_ROUTE + ' m de la route</dt><dd>' + s.offRoute + '</dd>' +
+      '<dt>Recalage</dt><dd>' + match + '</dd></dl>' +
+      '<button class="btn btn-go" id="traceGoBtn">Rejouer la trace</button>';
+    box.querySelector('.trace-title').textContent = title;
+    box.hidden = false;
+    $('#traceGoBtn').addEventListener('click', () => startNav(R));
+  }
+
   function runScenario(sc) {
     document.querySelectorAll('.scenario').forEach((b) => b.classList.toggle('active', b.dataset.id === sc.id));
     startNav(fromScenario(sc), sc.start);
@@ -1282,6 +1585,7 @@ button, input, select { font: inherit; color: inherit; }
 
   // ---------- démarrage ----------
   buildPanel();
+  buildReplayPanel();
   initScene();
   requestAnimationFrame(frame);
   initMap().then(() => {
@@ -1290,7 +1594,7 @@ button, input, select { font: inherit; color: inherit; }
   });
 
   // accès pour les tests
-  window.AMAP_FR = { SIM, SCENARIOS, fromScenario, fromOsrm, runScenario, startNav, MAP };
+  window.AMAP_FR = { SIM, SCENARIOS, fromScenario, fromOsrm, runScenario, startNav, MAP, parseGpx, routeFromGpx, attachTrace, syntheticTrace };
 })();
 
 </script>
